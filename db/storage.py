@@ -10,7 +10,7 @@ import shutil
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from common.config import BACKUP_DIR, DB_PATH, SCHEMA_PATH
 
@@ -213,6 +213,28 @@ def add_account(label: str, cookies_path: str, platform: str = "instagram",
             (label, platform, cookies_path, note),
         )
         return cur.lastrowid
+
+
+def add_account_with_cookies(label: str, platform: str, save: Callable[[int], str]) -> int:
+    """Создаёт аккаунт, когда путь к cookies зависит от его id.
+
+    save(id) пишет файл и возвращает путь. Всё в одной транзакции: бот не увидит
+    аккаунт без cookies, а если save упал — строки в базе не останется.
+    """
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            account_id = conn.execute(
+                "INSERT INTO accounts (label, platform, cookies_path) VALUES (?, ?, '')",
+                (label, platform),
+            ).lastrowid
+            conn.execute("UPDATE accounts SET cookies_path = ? WHERE id = ?",
+                         (save(account_id), account_id))
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+        return account_id
 
 
 def get_account(account_id: int) -> dict | None:

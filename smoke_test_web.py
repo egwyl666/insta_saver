@@ -76,6 +76,8 @@ for _ in range(5):
     c.post("/login", data={"user": "admin", "password": "wrong"}, environ_base={"REMOTE_ADDR": "9.9.9.9"})
 r = c.post("/login", data={"user": "admin", "password": "secret"}, environ_base={"REMOTE_ADDR": "9.9.9.9"})
 check("после 5 промахов — пауза даже с верным паролем", r.status_code == 429)
+r = c.post("/login", data={"user": "админ", "password": "secret"}, environ_base={"REMOTE_ADDR": "8.8.4.4"})
+check("логин кириллицей — обычный отказ, не 500", r.status_code == 200, r.status_code)
 r = c.post("/login?next=//evil.com", data={"user": "admin", "password": "secret"})
 check("верный пароль пускает, open redirect отбит", r.status_code == 302 and r.location == "/", r.location)
 
@@ -133,6 +135,42 @@ path = Path(config.DATA_DIR.parent) / accs[0]["cookies_path"]
 c.post(f"/accounts/{acc_id}/delete", data={"csrf": token})
 check("удаление: записи нет", storage.get_account(acc_id) is None)
 check("удаление: файл cookies стёрт", not path.exists())
+
+print("\n== Похожие имена аккаунтов ==")
+
+
+def cookies(value):
+    return raw.replace(b"abc", value)
+
+
+def stored(account_id):
+    return crypto.load(storage.get_account(account_id)["cookies_path"])
+
+
+one, _ = pool.add_or_update("user.name", cookies(b"one"))
+two, _ = pool.add_or_update("username", cookies(b"two"))
+check("user.name и username не затирают друг друга",
+      stored(one) == cookies(b"one") and stored(two) == cookies(b"two"))
+pool.remove(two)
+check("удаление одного не трогает cookies другого", stored(one) == cookies(b"one"))
+pool.remove(one)
+
+# База от старой версии: оба аккаунта уже ссылаются на один файл.
+shared = crypto.store("user.name", cookies(b"shared"))
+one = storage.add_account("user.name", shared)
+two = storage.add_account("username", shared)
+pool.add_or_update("user.name", cookies(b"new"))
+check("старая база: перезаливка разводит аккаунты по разным файлам",
+      stored(one) == cookies(b"new") and stored(two) == cookies(b"shared"))
+pool.remove(one)
+check("старая база: общий файл жив, пока нужен второму", stored(two) == cookies(b"shared"))
+pool.remove(two)
+check("старая база: ничей файл удалён", not any(config.COOKIES_DIR.glob("*.enc")))
+try:
+    pool.add_or_update("broken", b"not cookies")
+except crypto.CookiesError:
+    pass
+check("мусорные cookies не оставляют аккаунт в базе", storage.list_accounts() == [])
 
 print("\n== Настройки ==")
 c.post("/settings", data={"csrf": token, "max_file_mb": "abc"})

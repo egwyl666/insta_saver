@@ -49,10 +49,26 @@ def _validate_netscape(raw: bytes) -> None:
 
 
 def store(label: str, raw: bytes) -> str:
-    """Шифрует и кладёт в data/cookies/. Возвращает путь для БД."""
-    _validate_netscape(raw)
+    """Шифрует и кладёт в data/cookies/. Возвращает путь для БД.
+
+    Разные label могут дать одно имя файла (user.name и username), поэтому
+    аккаунты пула сохраняет store_for_account.
+    """
     safe = "".join(c for c in label if c.isalnum() or c in "-_")[:40] or "account"
-    path = COOKIES_DIR / f"{safe}.cookies.enc"
+    return _write(f"{safe}.cookies.enc", raw)
+
+
+def store_for_account(account_id: int, raw: bytes) -> str:
+    """То же, но имя файла — по id аккаунта, поэтому оно уникально.
+
+    Точка перед id не даёт совпасть с именами из store(): там точек нет.
+    """
+    return _write(f"account.{account_id}.cookies.enc", raw)
+
+
+def _write(name: str, raw: bytes) -> str:
+    _validate_netscape(raw)
+    path = COOKIES_DIR / name
     path.write_bytes(_fernet().encrypt(raw))
     os.chmod(path, 0o600)
     return str(path.relative_to(COOKIES_DIR.parent.parent))

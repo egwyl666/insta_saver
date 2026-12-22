@@ -127,7 +127,9 @@ def create_app(**overrides) -> Flask:
             if time.time() < until:
                 flash(f"Слишком много попыток. Подожди {int(until - time.time()) // 60 + 1} мин.", "err")
                 return render_template("login.html"), 429
-            ok = (secrets.compare_digest(request.form.get("user", ""), app.config["WEB_USER"])
+            # Байты, а не строки: на не-ASCII строках compare_digest бросает TypeError.
+            ok = (secrets.compare_digest(request.form.get("user", "").encode("utf-8"),
+                                         app.config["WEB_USER"].encode("utf-8"))
                   and check_password_hash(app.config["WEB_PASSWORD_HASH"],
                                           request.form.get("password", "")))
             if ok:
