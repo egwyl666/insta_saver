@@ -163,6 +163,126 @@ acc2 = storage.add_account("acc_two", crypto.store("acc_two", raw))
 check("два аккаунта в пуле", len(storage.list_accounts("instagram")) == 2)
 
 
+def due_now(*ids):
+    with storage.db() as conn:
+        conn.executemany("UPDATE tasks SET next_check_at = '2000-01-01 00:00:00' WHERE id = ?", [(i,) for i in ids])
+
+
+async def drain(bot):
+    done = []
+    while not qmod.task_queue.empty():
+        done.append(await qmod.task_queue.get())
+        await qmod.process(bot, done[-1])
+    return done
+
+
+async def private_queue(bot, first):
+    print("\n== Ожидание закрытого профиля ==")
+    calls = []
+    state = {"error": dl.E_PRIVATE}
+
+    async def fake(url, work_dir, cookies=None, timeout=300):
+        calls.append((url, cookies is not None))
+        if state["error"]:
+            raise dl.DownloadError(state["error"], "x")
+        make_files(work_dir, ["01_a.jpg"])
+        return dl.DownloadResult(items=dl.collect(work_dir))
+
+    def new(n, user="PrivGuy", kind="post"):
+        return storage.create_task(222, 222, f"https://instagram.com/{user}/p/{n}", f"h_{n}", "instagram", kind, user)
+
+    qmod.DOWNLOADERS["instagram"] = fake
+    second = new("P2")
+    await qmod.process(bot, second)
+    await drain(bot)
+    pinned = storage.get_task(second)["account_id"]
+    with storage.db() as conn:  # обе задачи ждут один аккаунт
+        conn.execute("UPDATE tasks SET account_id = ? WHERE id = ?", (pinned, first))
+    storage.upsert_private_target("privguy", pinned)
+
+    calls.clear()
+    bot.messages.clear()
+    due_now(first, second)
+    expires = storage.get_task(first)["expires_at"]
+    await qmod.check_pending(bot)
+    await drain(bot)
+    rows = [storage.get_task(t) for t in (first, second)]
+    check("одна проверка на профиль, без анонимной попытки", [c[1] for c in calls] == [True], f"{calls}")
+    check("не пустили: обе ждут дальше", all(r["status"] == "pending_access" and r["next_check_at"] > "2001"
+                                             for r in rows), f"{[r['status'] for r in rows]}")
+    check("срок ожидания не продлевается", storage.get_task(first)["expires_at"] == expires)
+    check("повторная проверка молчит", bot.messages == [], f"{bot.messages}")
+    await qmod.check_pending(bot)
+    check("раньше срока не проверяем", qmod.task_queue.empty())
+
+    for code in (dl.E_TIMEOUT, dl.E_RATE):
+        state["error"] = code
+        due_now(first)
+        await qmod.check_pending(bot)
+        await drain(bot)
+        check(f"{code} во время ожидания не снимает задачу", storage.get_task(first)["status"] == "pending_access")
+    due_now(first)
+    calls.clear()
+    await qmod.check_pending(bot)
+    await drain(bot)
+    check("нужный аккаунт отдыхает: другим не проверяем", calls == []
+          and storage.get_task(first)["status"] == "pending_access", f"{calls}")
+    storage.set_account_status(pinned, "active")
+
+    state["error"] = None
+    due_now(first)
+    bot.messages.clear()
+    await qmod.check_pending(bot)
+    order = await drain(bot)
+    check("доступ дали: скачались обе задачи", sorted(order) == sorted([first, second])
+          and all(storage.get_task(t)["status"] == "done" for t in (first, second)), f"{order}")
+    check("юзеру сказали, что доступ есть", sum("Доступ к закрытому" in m for m in bot.messages) == 2)
+    check("запомнили подписанный аккаунт", storage.get_access_state("privguy", pinned) == "granted")
+    check("дальше берём его, даже если он нагружен больше", all(
+        storage.pick_account(for_user="PrivGuy")["id"] == pinned for _ in range(3)
+        if storage.touch_account(pinned) is None))
+
+    state["error"] = dl.E_PRIVATE
+    gone, late, banned = new("G", "other1"), new("L", "other2"), new("B", "other3")
+    for t in (gone, late, banned):
+        await qmod.process(bot, t)
+    await drain(bot)
+    check("ждут трое", all(storage.get_task(t)["status"] == "pending_access" for t in (gone, late, banned)))
+    state["error"] = dl.E_NOT_FOUND
+    due_now(gone)
+    await qmod.check_pending(bot)
+    await drain(bot)
+    check("пост удалили, пока ждали: failed", storage.get_task(gone)["status"] == "failed")
+    with storage.db() as conn:
+        conn.execute("UPDATE tasks SET expires_at = '2000-01-01 00:00:00' WHERE id = ?", (late,))
+    bot.messages.clear()
+    await qmod.check_pending(bot)
+    check("срок вышел: expired и сообщение", storage.get_task(late)["status"] == "expired"
+          and any("так и не открыли" in m for m in bot.messages), f"{bot.messages}")
+    storage.set_user_status(222, "banned")
+    due_now(banned)
+    await qmod.check_pending(bot)
+    check("забаненному не качаем", storage.get_task(banned)["status"] == "cancelled" and qmod.task_queue.empty())
+    storage.set_user_status(222, "active")
+
+    state["error"] = dl.E_PRIVATE
+    dying = new("D", "other4")
+    await qmod.process(bot, dying)
+    await drain(bot)
+    old = storage.get_task(dying)["account_id"]
+    storage.set_account_status(old, "expired")
+    due_now(dying)
+    bot.messages.clear()
+    await qmod.check_pending(bot)
+    await drain(bot)
+    row = storage.get_task(dying)
+    check("аккаунт выбыл: ждём с другим и просим подписаться заново", row["status"] == "pending_access"
+          and row["account_id"] != old and any("@other4" in m for m in bot.messages), f"{bot.messages}")
+    storage.cancel_task(dying)
+    for a in storage.list_accounts("instagram"):
+        storage.set_account_status(a["id"], "active")
+
+
 async def main():
     bot = FakeBot()
 
@@ -255,10 +375,19 @@ async def main():
     t3 = storage.create_task(222, 222, "https://instagram.com/p/PRIV", "h_PRIV",
                              "instagram", "post", "privguy")
     await qmod.process(bot, t3)
-    check("приватный -> failed", storage.get_task(t3)["status"] == "failed")
-    check("юзеру объяснили причину", any("приватн" in m.lower() for m in bot.messages),
-          f"{bot.messages}")
+    row = storage.get_task(t3)
+    check("приватный -> ждёт доступа", row["status"] == "queued" and (await qmod.task_queue.get()) == t3)
+    await qmod.process(bot, t3)
+    row = storage.get_task(t3)
+    check("второй аккаунт тоже не подписан -> pending_access",
+          row["status"] == "pending_access" and row["expires_at"] and row["next_check_at"], row["status"])
+    check("юзеру сказали, что ждём", any(f"/cancel {t3}" in m for m in bot.messages), f"{bot.messages}")
+    label = storage.get_account(row["account_id"])["label"]
+    check("владельцу сказали, с какого аккаунта подписаться",
+          any("@privguy" in m and label in m for m in bot.messages), f"{bot.messages}")
+    await private_queue(bot, t3)
 
+    qmod.DOWNLOADERS["instagram"] = fake_private
     bot.messages.clear()
     t4 = storage.create_task(222, 222, "https://instagram.com/stories/privguy/1", "h_ST",
                              "instagram", "story", "privguy")

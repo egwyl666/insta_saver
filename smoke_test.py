@@ -183,6 +183,40 @@ storage.set_setting("cache_enabled", "1")
 print("\n== Backup / stats ==")
 dest = storage.backup("smoke")
 check("бэкап создан", Path(dest).exists() and Path(dest).stat().st_size > 0)
+from datetime import datetime, timedelta  # noqa: E402
+
+backups = Path(dest).parent
+first_auto = storage.auto_backup()
+check("автобэкап сделан, второй за сутки не нужен", first_auto and storage.auto_backup() is None)
+Path(first_auto).unlink()
+
+
+def fake_backup(days, tag="auto"):
+    stamp = (datetime.now() - timedelta(days=days)).strftime("%Y%m%d_%H%M%S")
+    path = backups / f"bot_{stamp}_{tag}.db"
+    path.write_bytes(b"x")
+    return path
+
+
+Path(dest).unlink()
+aged = [fake_backup(d) for d in (20, 30, 40, 50)] + [fake_backup(25, "settings")]
+foreign = backups / "my_copy.db"
+foreign.write_bytes(b"x")
+storage.prune_backups()
+check("старые бэкапы удалены, последние 3 остались", [p.exists() for p in aged] == [True, True, False, False, True])
+check("чужой файл в папке не тронут", foreign.exists())
+fresh_backup = fake_backup(1)
+storage.set_setting("backup_keep_days", "0")
+check("0 дней — не чистим", storage.prune_backups() == 0 and aged[1].exists())
+storage.set_setting("backup_keep_days", "14")
+check("автобэкап раз в сутки", storage.auto_backup() is not None and fresh_backup.exists())
+storage.log("old_event")
+with storage.db() as conn:
+    conn.execute("UPDATE logs SET created_at = datetime('now', '-100 days') WHERE event = 'old_event'")
+storage.log("new_event")
+check("старые события удалены, новые остались", storage.prune_logs() == 1
+      and storage.list_logs("new_event") and not storage.list_logs("old_event"))
+
 stats = storage.dashboard_stats()
 check("статистика собирается", stats["tasks_day"] >= 4 and "by_status" in stats)
 storage.log("test_event", tg_id=111, detail="hello")
