@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sys
 from pathlib import Path
@@ -19,8 +20,8 @@ from telegram.ext import (  # noqa: E402
     filters,
 )
 
-from bot import handlers  # noqa: E402
-from bot.queue import purge_tmp, start_workers  # noqa: E402
+from bot import alerts, handlers  # noqa: E402
+from bot.queue import check_pending, purge_tmp, start_workers  # noqa: E402
 from common.config import ADMIN_TG_ID, BOT_TOKEN  # noqa: E402
 from db import storage  # noqa: E402
 
@@ -48,6 +49,25 @@ async def _periodic_cleanup(context) -> None:
     removed = purge_tmp(keep)
     if removed:
         log.info("подчистил tmp: %s папок", removed)
+
+
+async def _check_pending(context) -> None:
+    await check_pending(context.bot)
+
+
+def _maintain() -> None:
+    made = storage.auto_backup()
+    if made:
+        log.info("бэкап базы: %s, старых удалено: %s", made, storage.prune_backups())
+        log.info("старых событий удалено: %s", storage.prune_logs())
+
+
+async def _daily_maintenance(context) -> None:
+    try:
+        await asyncio.to_thread(_maintain)
+    except Exception as exc:  # нет места, сломалась карта — владелец должен узнать
+        log.exception("обслуживание базы не удалось")
+        await alerts.alert(context.bot, "maintenance", f"Бэкап базы не сделан: {exc}"[:300], throttle=24 * 3600)
 
 
 def main() -> None:
@@ -83,6 +103,8 @@ def main() -> None:
 
     if app.job_queue:
         app.job_queue.run_repeating(_periodic_cleanup, interval=1800, first=600)
+        app.job_queue.run_repeating(_check_pending, interval=300, first=60)
+        app.job_queue.run_repeating(_daily_maintenance, interval=3600, first=120)
 
     log.info("бот стартует")
     app.run_polling(drop_pending_updates=True)

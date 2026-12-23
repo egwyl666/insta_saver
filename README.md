@@ -2,8 +2,7 @@
 
 Whitelist, a pool of throwaway Instagram accounts, file_id cache, web admin on port 9000.
 
-Done: **stage 1** (database and storage layer), **stage 2** (bot core) and **stage 4** (web admin).
-Coming up: waiting queue for follow requests (stage 3).
+Done: database and storage layer, bot core, waiting queue for private profiles, web admin.
 
 ## Features
 
@@ -18,6 +17,7 @@ Coming up: waiting queue for follow requests (stage 3).
 - Carousels are sent as albums, split into chunks of 10 files (Telegram's limit)
 - Cache: a repeated link is served instantly by `file_id`, without downloading again
 - Account pool: load is spread across accounts, with cooldowns; an expired account drops out on its own and the task moves to the next one
+- Private profiles: the task waits for access and is delivered as soon as an account from the pool can see the profile
 - Several owners: every admin gets alerts via DM (throttled) and admin commands
 - `/queue`, `/cancel`, admin commands `/allow`, `/ban`, `/stats`, `/owner`, `/unowner`
 - Web admin: accounts (upload cookies), users and owners, tasks, settings, event log
@@ -31,13 +31,13 @@ the bot token, your Telegram ID and a password for the web admin, and creates th
 Linux / Raspberry Pi:
 
 ```bash
-sudo apt-get install -y git python3-venv ffmpeg && git clone -b claude/nice-sagan-eoqy9o https://github.com/egwyl666/insta_saver.git ~/dl_bot && cd ~/dl_bot && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python -m db.init_db --setup
+sudo apt-get install -y git python3-venv ffmpeg && git clone https://github.com/egwyl666/insta_saver.git ~/dl_bot && cd ~/dl_bot && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python -m db.init_db --setup
 ```
 
 Windows (PowerShell, needs Python 3.10+ and winget):
 
 ```powershell
-winget install -e --id Git.Git; winget install -e --id Gyan.FFmpeg; git clone -b claude/nice-sagan-eoqy9o https://github.com/egwyl666/insta_saver.git $HOME\dl_bot; cd $HOME\dl_bot; py -m venv .venv; .venv\Scripts\pip install -r requirements.txt; .venv\Scripts\python -m db.init_db --setup
+winget install -e --id Git.Git; winget install -e --id Gyan.FFmpeg; git clone https://github.com/egwyl666/insta_saver.git $HOME\dl_bot; cd $HOME\dl_bot; py -m venv .venv; .venv\Scripts\pip install -r requirements.txt; .venv\Scripts\python -m db.init_db --setup
 ```
 
 `--setup` is safe to re-run: it keeps what is already filled in and only asks for what is missing.
@@ -80,8 +80,24 @@ It is plain HTTP: keep the port inside your home network or behind a VPN (Tailsc
 WireGuard) — do not forward it to the internet. After 5 wrong passwords the IP is locked out for 5 minutes.
 
 Sections: summary, accounts (upload/refresh cookies, disable, delete), users and owners,
-tasks (filter, cancel), settings, event log. The database is backed up to `data/backups`
-before settings changes and account deletions.
+tasks (filter, cancel), settings, event log.
+
+## Private profiles
+
+When a post turns out to be private, the bot tries the other accounts of the pool. If none of them
+follows the profile, the task waits and every owner gets a message naming the account that should follow it.
+The bot never sends follow requests itself: automated follows get accounts blocked. Follow the profile
+from that account by hand; the bot checks access every hour on the first day, every 3 hours on the
+second and every 6 hours after that, with one request per profile, and then delivers all waiting posts.
+After `pending_ttl_days` (7) the task expires and the user is told. Stories of private profiles
+do not wait unless `stories_for_private` is on: they live for only 24 hours.
+
+## Backups
+
+The bot backs up the database to `data/backups` once a day; the web admin also does it before settings changes
+and account deletions. Backups older than `backup_keep_days` (14) are deleted, the last 3 always stay.
+The event log keeps `logs_keep_days` (90). The owners are alerted if a backup fails.
+A backup holds the database only: `.env` and `data/cookies` are not in it, and it stays on the same disk.
 
 ## Owners
 

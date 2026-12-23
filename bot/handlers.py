@@ -107,7 +107,7 @@ async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not tasks:
         await update.message.reply_text(texts.QUEUE_EMPTY)
         return
-    lines = [texts.QUEUE_ROW.format(id=t["id"], status=t["status"], url=t["url"]) for t in tasks]
+    lines = [texts.QUEUE_ROW.format(id=t["id"], status=texts.STATUS.get(t["status"], t["status"]), url=t["url"]) for t in tasks]
     await update.message.reply_text(texts.QUEUE_HEADER + "\n".join(lines),
                                     disable_web_page_preview=True)
 

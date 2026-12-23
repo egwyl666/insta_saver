@@ -128,7 +128,9 @@ INSERT OR IGNORE INTO settings (key, value) VALUES
     ('cache_enabled',         '1'),
     ('instagram_anon_first',  '1'),     -- сначала пробуем инсту без аккаунта
     ('stories_for_private',   '0'),     -- сторис приватных в очередь не ставим: протухнут
-    ('tmp_keep_minutes',      '30');
+    ('tmp_keep_minutes',      '30'),
+    ('backup_keep_days',      '14'),    -- 0 — не удалять
+    ('logs_keep_days',        '90');    -- 0 — не удалять
 
 -- ---------------------------------------------------------------
 -- Лог событий

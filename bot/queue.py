@@ -18,8 +18,8 @@ from bot.sender import cleanup, send_from_cache, send_media
 from common.config import TMP_DIR
 from db import storage
 from downloaders import instagram, twitter
-from downloaders.base import (ACCOUNT_FATAL, E_NOT_FOUND, E_PRIVATE, E_RATE, DownloadError,
-                               check_sizes)
+from downloaders.base import (ACCOUNT_FATAL, E_LOGIN, E_NOT_FOUND, E_PRIVATE, E_RATE, E_TIMEOUT,
+                               E_UNKNOWN, DownloadError, check_sizes)
 
 log = logging.getLogger(__name__)
 
@@ -46,9 +46,21 @@ def purge_tmp(max_age_min: int = 30) -> int:
     return removed
 
 
-async def _resolve_account(bot, source: str) -> dict | None:
+def _is_waiting(task: dict) -> bool:
+    """Задача уже стояла в ожидании доступа: это повторная проверка, а не первая попытка."""
+    return task["expires_at"] is not None
+
+
+async def _resolve_account(bot, task: dict) -> dict | None:
     """Инсте аккаунт нужен, твиттеру — по желанию."""
-    account = storage.pick_account(platform=source)
+    source = task["source"]
+    if _is_waiting(task) and task["account_id"]:
+        # Проверяем тем аккаунтом, с которого просили подписаться. Отдыхает — подождём его.
+        pinned = storage.get_account(task["account_id"])
+        if pinned and pinned["status"] in ("active", "cooldown"):
+            return storage.pick_account(source, only=pinned["id"])
+    account = (storage.pick_account(source, exclude=_no_access.get(task["id"], ()), for_user=task["target_user"])
+               or storage.pick_account(source))
     if account is None and source == "instagram":
         if not storage.has_active_accounts("instagram"):
             await alerts.no_accounts(bot, "instagram")
@@ -65,12 +77,17 @@ ANON_RATE_PAUSE = 30 * 60  # после rate limit анонимно не ход�
 
 _anon_paused_until = 0.0
 _needs_account: set[int] = set()  # задачи, которые уже не прошли анонимно
+_no_access: dict[int, set[int]] = {}  # задача → аккаунты, которым закрытый профиль не открылся
+
+# Во время ожидания эти ошибки временные: не бросаем задачу, а проверяем в следующий раз.
+WAIT_ON = {E_PRIVATE, E_LOGIN, E_RATE, E_TIMEOUT, E_UNKNOWN, E_NO_ACCOUNT} | set(ACCOUNT_FATAL)
 
 
 def _anon_allowed(task: dict) -> bool:
     return (task["source"] == "instagram"
             and task["media_kind"] not in NEEDS_LOGIN
             and task["id"] not in _needs_account
+            and not _is_waiting(task)
             and time.time() >= _anon_paused_until
             and storage.get_bool("instagram_anon_first", True))
 
@@ -120,7 +137,7 @@ async def process(bot, task_id: int) -> None:
 
         # --- с аккаунтом: закрытые профили, 18+, сторис ---
         if result is None:
-            account = await _resolve_account(bot, task["source"])
+            account = await _resolve_account(bot, task)
             if account is None and task["source"] == "instagram":
                 raise DownloadError(E_NO_ACCOUNT, "нет живого аккаунта")
             if account:
@@ -130,6 +147,11 @@ async def process(bot, task_id: int) -> None:
                 result = await download(url, work_dir, cookies=None)
 
         check_sizes(result.items, storage.get_int("max_file_mb", 49))
+
+        if _is_waiting(task):
+            await bot.send_message(chat_id, texts.PENDING_GRANTED.format(id=task_id))
+        if account:
+            await _access_granted(task, account)
 
         sent, skipped = await send_media(
             bot, chat_id, result.items, task["url_hash"],
@@ -165,6 +187,65 @@ async def process(bot, task_id: int) -> None:
         cleanup(work_dir)
         if storage.get_task(task_id)["status"] != "queued":
             _needs_account.discard(task_id)
+            _no_access.pop(task_id, None)
+
+
+async def _access_granted(task: dict, account: dict) -> None:
+    """Профиль открылся: запоминаем аккаунт и сразу запускаем остальные задачи по этому профилю."""
+    user = task["target_user"]
+    if not user or storage.get_access_state(user, account["id"]) is None:
+        return
+    storage.set_access_state(user, account["id"], "granted")
+    for other in storage.tasks_waiting_for(user, account["id"]):
+        storage.set_task_status(other["id"], "queued")
+        await enqueue(other["id"])
+
+
+async def _wait_for_access(bot, task: dict, account: dict) -> None:
+    """Закрытый профиль: ставим задачу в ожидание и просим владельца подписаться."""
+    task_id, user = task["id"], task["target_user"]
+    first = not _is_waiting(task)
+    if first:
+        storage.park_pending(task_id, account["id"], user)
+    else:
+        storage.repark_pending(task_id, account["id"])
+    if user:
+        storage.upsert_private_target(user, account["id"])
+        storage.set_access_state(user, account["id"], "requested")
+    days = storage.get_int("pending_ttl_days", 7)
+    if first:
+        storage.log("waiting_access", tg_id=task["tg_id"], task_id=task_id, account_id=account["id"], detail=user)
+        await bot.send_message(task["chat_id"], texts.PENDING.format(id=task_id, days=days))
+    if first or task["account_id"] != account["id"]:  # прежний аккаунт выбыл — подписаться надо с нового
+        await alerts.alert(bot, f"follow_{account['id']}_{user or task['url_hash']}",
+                           texts.FOLLOW_NEEDED.format(user=f" @{user}" if user else "", label=account["label"],
+                                                      days=days, url=task["url"]), throttle=24 * 3600)
+
+
+async def check_pending(bot) -> None:
+    """Раз в несколько минут: снимаем просроченные ожидания и проверяем те, которым пора."""
+    for task in storage.expire_old_tasks():
+        storage.log("waiting_expired", tg_id=task["tg_id"], task_id=task["id"])
+        try:
+            await bot.send_message(task["chat_id"], texts.PENDING_EXPIRED.format(id=task["id"], url=task["url"]))
+        except Exception as exc:  # юзер мог заблокировать бота
+            log.warning("задача %s: не смог сказать, что ожидание кончилось: %s", task["id"], exc)
+
+    covered: set[int] = set()
+    for task in storage.due_pending_tasks():
+        if task["id"] in covered:
+            continue
+        if not storage.is_allowed(task["tg_id"]):  # забанили, пока ждал
+            storage.cancel_task(task["id"])
+            continue
+        # Один запрос на профиль: остальные его задачи ждут результата этой проверки.
+        if task["target_user"]:
+            for other in storage.tasks_waiting_for(task["target_user"], task["account_id"]):
+                if other["id"] != task["id"]:
+                    storage.repark_pending(other["id"])
+                    covered.add(other["id"])
+        storage.set_task_status(task["id"], "queued")
+        await enqueue(task["id"])
 
 
 async def _handle_failure(bot, task: dict, account: dict | None, exc: DownloadError) -> None:
@@ -192,8 +273,22 @@ async def _handle_failure(bot, task: dict, account: dict | None, exc: DownloadEr
             storage.log("retry_other_account", task_id=task_id, account_id=account["id"])
             return
 
-    # Приватный профиль — материал для этапа 3 (ожидание подписки).
-    # Пока честно объясняем, почему не смогли.
+    # Приватный профиль: может, на него подписан другой аккаунт, а если нет — ждём доступа.
+    waits = task["media_kind"] != "story" or storage.get_bool("stories_for_private", False)
+    if code == E_PRIVATE and account and task["source"] == "instagram" and waits:
+        tried = _no_access.setdefault(task_id, set())
+        tried.add(account["id"])
+        if not _is_waiting(task) and storage.pick_account("instagram", exclude=tried):
+            storage.set_task_status(task_id, "queued")
+            await enqueue(task_id)
+            return
+        await _wait_for_access(bot, task, account)
+        return
+    if _is_waiting(task) and code in WAIT_ON:
+        storage.repark_pending(task_id)
+        storage.log("waiting_check_failed", task_id=task_id, account_id=account["id"] if account else None, detail=code)
+        return
+
     if code == E_PRIVATE:
         if task["media_kind"] == "story":
             await bot.send_message(chat_id, texts.STORY_PRIVATE)

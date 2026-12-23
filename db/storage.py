@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import sqlite3
 from contextlib import contextmanager
@@ -62,6 +63,47 @@ def backup(tag: str = "manual") -> str:
         finally:
             target.close()
     return str(dest)
+
+
+_BACKUP_NAME = re.compile(r"bot_(\d{8}_\d{6})_(.+)\.db")
+
+
+def _backups() -> list[tuple[datetime, str, Any]]:
+    """(когда, метка, файл), новые первыми. Чужие файлы в папке не трогаем."""
+    found = []
+    for path in BACKUP_DIR.glob("bot_*.db"):
+        m = _BACKUP_NAME.fullmatch(path.name)
+        if m:
+            found.append((datetime.strptime(m[1], "%Y%m%d_%H%M%S"), m[2], path))
+    return sorted(found, key=lambda b: b[0], reverse=True)
+
+
+def auto_backup(every_hours: int = 24) -> str | None:
+    """Бэкап по расписанию. Проверяем по файлам, чтобы рестарты бота не плодили копии."""
+    last = next((when for when, tag, _ in _backups() if tag == "auto"), None)
+    if last and datetime.now() - last < timedelta(hours=every_hours):
+        return None
+    return backup("auto")
+
+
+def prune_backups(keep_min: int = 3) -> int:
+    """Удаляет бэкапы старше backup_keep_days, но последние keep_min оставляет всегда. 0 — не чистить."""
+    days = get_int("backup_keep_days", 14)
+    if days <= 0:
+        return 0
+    old = [path for when, _, path in _backups()[keep_min:] if datetime.now() - when > timedelta(days=days)]
+    for path in old:
+        path.unlink(missing_ok=True)
+    return len(old)
+
+
+def prune_logs() -> int:
+    """Удаляет события старше logs_keep_days. 0 — не чистить."""
+    days = get_int("logs_keep_days", 90)
+    if days <= 0:
+        return 0
+    with db() as conn:
+        return conn.execute("DELETE FROM logs WHERE created_at < ?", (_in(-days * 24 * 60),)).rowcount
 
 
 def _rows(conn, sql: str, params: Iterable = ()) -> list[dict]:
@@ -253,8 +295,13 @@ def list_accounts(platform: str | None = None) -> list[dict]:
         return _rows(conn, sql, params)
 
 
-def pick_account(platform: str = "instagram") -> dict | None:
-    """Наименее нагруженный живой аккаунт. Cooldown снимаем по времени."""
+def pick_account(platform: str = "instagram", *, only: int | None = None,
+                 exclude: Iterable[int] = (), for_user: str | None = None) -> dict | None:
+    """Наименее нагруженный живой аккаунт. Cooldown снимаем по времени.
+
+    for_user — чей профиль качаем: если какой-то аккаунт на него уже подписан, берём его.
+    """
+    exclude = tuple(exclude)
     with db() as conn:
         conn.execute(
             "UPDATE accounts SET status = 'active', cooldown_until = NULL "
@@ -264,8 +311,12 @@ def pick_account(platform: str = "instagram") -> dict | None:
         return _row(
             conn,
             "SELECT * FROM accounts WHERE platform = ? AND status = 'active' "
-            "ORDER BY COALESCE(last_used_at, '') ASC, tasks_total ASC LIMIT 1",
-            (platform,),
+            "AND (? IS NULL OR id = ?) "
+            f"AND id NOT IN ({','.join('?' * len(exclude))}) "
+            "ORDER BY EXISTS (SELECT 1 FROM private_targets p WHERE p.account_id = accounts.id "
+            "AND p.username = ? AND p.access_state = 'granted') DESC, "
+            "COALESCE(last_used_at, '') ASC, tasks_total ASC LIMIT 1",
+            (platform, only, only, *exclude, (for_user or "").lower()),
         )
 
 
@@ -384,17 +435,26 @@ def bump_attempts(task_id: int) -> None:
         conn.execute("UPDATE tasks SET attempts = attempts + 1 WHERE id = ?", (task_id,))
 
 
-def park_pending(task_id: int, account_id: int, target_user: str) -> None:
+def park_pending(task_id: int, account_id: int, target_user: str | None) -> None:
     """Задача уходит в ожидание доступа к приватному профилю."""
     ttl_days = get_int("pending_ttl_days", 7)
     first = get_int("check_interval_1_min", 60)
     with db() as conn:
         conn.execute(
-            "UPDATE tasks SET status = 'pending_access', account_id = ?, target_user = ?, "
-            "next_check_at = ?, expires_at = ? WHERE id = ?",
+            "UPDATE tasks SET status = 'pending_access', account_id = ?, "
+            "target_user = COALESCE(?, target_user), next_check_at = ?, expires_at = ? WHERE id = ?",
             (account_id, target_user, _in(first),
              _in(ttl_days * 24 * 60), task_id),
         )
+
+
+def repark_pending(task_id: int, account_id: int | None = None) -> None:
+    """Проверка не дала результата: ждём дальше. Срок ожидания (expires_at) не продлеваем."""
+    bump_attempts(task_id)
+    with db() as conn:
+        conn.execute("UPDATE tasks SET status = 'pending_access', account_id = COALESCE(?, account_id) "
+                     "WHERE id = ? AND status IN ('running', 'pending_access')", (account_id, task_id))
+    reschedule_pending(task_id, get_task(task_id)["attempts"])
 
 
 def reschedule_pending(task_id: int, attempts: int) -> None:
